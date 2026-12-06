@@ -25,7 +25,7 @@ ln -s /tmp/rs-victim "$TR/mnt/usb/r.hc"
 r=$(wait_job "$j")
 expect "restore onto a swapped name fails" "$(field "$r" '@.ok')" false
 expect "symlink target of the restore untouched" "$(cat "$TR/tmp/rs-victim")" outside
-expect "container kept in the private directory" "$(cat "$TR"/mnt/usb/.vc-new.*/r.hc 2>/dev/null | grep -c restored)" 2
+expect "container kept in the private directory" "$(cat "$TR"/mnt/usb/.vc-new.*/vc-* 2>/dev/null | grep -c restored)" 2
 rm -f "$TR/mnt/usb/r.hc" "$TR/tmp/rs-victim"
 rm -rf "$TR"/mnt/usb/.vc-new.*
 

@@ -271,63 +271,15 @@ function abortButton(ctl) {
 	}, _('Abort'));
 }
 
-function installPackages(list) {
-	var limit = timeoutSec();
-	var statusEl = El('p');
-	var elapsed = 0;
-	var left = limit;
-	var ctl = { stopped: false };
-	function paint() {
-		statusEl.textContent = _('apk add %s — elapsed %s, timeout in %s').format(list.join(' '), fmtClock(elapsed), fmtClock(left));
-	}
-	modal(_('Install packages'), [
-		statusEl,
-		El('div', { 'class': 'right' }, [ abortButton(ctl) ])
-	]);
-	paint();
-	var iv = window.setInterval(function() {
-		elapsed++;
-		left--;
-		paint();
-	}, 1000);
-	var inst = rpc.declare({
-		object: 'luci.veracrypt',
-		method: 'pkg_install',
-		timeout: limit * 1000,
-		params: [ 'packages' ]
-	});
-	return inst(list.join(' ')).then(function(res) {
-		if (ctl.stopped) {
-			// Abort was pressed before the job id arrived.
-			return ((res && res.pending && res.job) ? callJobAbort(res.job) : Promise.resolve(null)).then(function(r) {
-				ui.hideModal();
-				showResult({ ok: false, error: (r && r.output) || _('Aborted.') });
-				return { ok: false, aborted: true };
-			});
-		}
-		if (res && res.pending) {
-			ctl.job = res.job;
-			return waitJob(left, statusEl, null, ctl);
-		}
-		return res;
-	}).then(function(res) {
-		window.clearInterval(iv);
-		if (ctl.stopped)
-			return false;
-		ui.hideModal();
-		showResult(res);
-		return res && res.ok !== false;
-	}).catch(function(err) {
-		window.clearInterval(iv);
-		ui.hideModal();
-		if (ctl.stopped)
-			return false;
-		var msg = err.message || String(err);
-		if (/permission|access denied/i.test(msg))
-			msg = _('Installing packages from this page needs the "luci-app-veracrypt-pkg" permission. Install %s under System → Software instead.').format(list.join(' '));
-		ui.addNotification(null, El('p', msg), 'error');
-		return false;
-	});
+/* Installing software is the package manager's job: open it in a new tab. */
+function softwareLink(list) {
+	return El('a', {
+		'class': 'btn cbi-button-apply',
+		'href': L.url('admin/system/package-manager'),
+		'target': '_blank',
+		'rel': 'noopener',
+		'title': _('Open System → Software in a new tab and install %s there.').format(list.join(' '))
+	}, _('Open System → Software'));
 }
 
 function ensureFsPackages(o) {
@@ -342,7 +294,7 @@ function ensureFsPackages(o) {
 			return true;
 		return new Promise(function(resolve) {
 			modal(_('Missing tools for %s').format(fs), [
-				El('p', _('Creating a volume with an inner %s filesystem needs these packages, which are not installed: %s. Already-present mkfs tools and kmods are not listed. Install with apk add, or create with filesystem=none and format after mapping.').format(fs, pkgs.join(' '))),
+				El('p', _('Creating a volume with an inner %s filesystem needs these packages, which are not installed: %s. Already-present mkfs tools and kmods are not listed. Install them under System → Software and create the volume again, or create with filesystem=none and format after mapping.').format(fs, pkgs.join(' '))),
 				El('div', { 'class': 'right' }, [
 					El('button', {
 						'type': 'button',
@@ -362,15 +314,7 @@ function ensureFsPackages(o) {
 						}
 					}, _('Create with filesystem=none')),
 					' ',
-					El('button', {
-						'type': 'button',
-						'class': 'btn cbi-button-apply',
-						'title': _('apk add %s, then create the volume with the chosen inner filesystem.').format(pkgs.join(' ')),
-						'click': function() {
-							ui.hideModal();
-							installPackages(pkgs).then(function(ok) { resolve(ok); });
-						}
-					}, _('apk add and continue'))
+					softwareLink(pkgs)
 				])
 			]);
 		});
@@ -396,15 +340,7 @@ function ensureFsckPackages(o) {
 						'click': function() { ui.hideModal(); resolve(false); }
 					}, _('Cancel')),
 					' ',
-					El('button', {
-						'type': 'button',
-						'class': 'btn cbi-button-apply',
-						'title': _('Install %s with apk add. fsck cannot run without these tools.').format(pkgs.join(' ')),
-						'click': function() {
-							ui.hideModal();
-							installPackages(pkgs).then(function(ok) { resolve(ok); });
-						}
-					}, _('apk add'))
+					softwareLink(pkgs)
 				])
 			]);
 		});
@@ -417,7 +353,7 @@ function showResult(res) {
 		var pkgs = String(res.need_packages).split(/[\s,]+/).filter(Boolean);
 		modal(_('Missing fsck tools'), [
 			El('pre', err || _('Checking a volume cannot be done without the matching fsck tool.')),
-			El('p', _('apk add %s').format(pkgs.join(' '))),
+			El('p', _('Install under System → Software: %s').format(pkgs.join(' '))),
 			El('div', { 'class': 'right' }, [
 				El('button', {
 					'type': 'button',
@@ -426,15 +362,7 @@ function showResult(res) {
 					'click': ui.hideModal
 				}, _('Cancel')),
 				' ',
-				El('button', {
-					'type': 'button',
-					'class': 'btn cbi-button-apply',
-					'title': _('Install %s with apk add. fsck cannot run without these tools.').format(pkgs.join(' ')),
-					'click': function() {
-						ui.hideModal();
-						installPackages(pkgs);
-					}
-				}, _('apk add'))
+				softwareLink(pkgs)
 			])
 		]);
 		return;

@@ -213,6 +213,7 @@ case $mode in
 		;;
 	*)
 		# mount: <volume> [<mountpoint>]
+		printf '%s\n' "$*" >> /tmp/vcstub.mountargs
 		[ -e /tmp/vcstub.fail.mount ] && { echo "Error: mount failed" >&2; exit 1; }
 		if [ -n "$stdinpw" ] && [ "$STDINPW" != "$PW" ]; then
 			echo "Error: Incorrect password or not a VeraCrypt volume." >&2

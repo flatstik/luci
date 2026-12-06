@@ -175,9 +175,15 @@ valid_action() {
 	esac
 }
 
+# veracrypt validates names and option lists itself; each value is passed as
+# one --option=value argument, so only its characters are checked here.
+valid_word() {
+	case $1 in *[!A-Za-z0-9_,-]*) return 1 ;; esac
+	return 0
+}
+
 valid_hash() {
-	[ -z "$1" ] && return 0
-	case $1 in sha-512|sha-256|whirlpool|streebog) return 0 ;; *) return 1 ;; esac
+	valid_word "$1"
 }
 
 valid_encryption() {
@@ -191,8 +197,7 @@ valid_encryption() {
 }
 
 valid_filesystem() {
-	[ -z "$1" ] && return 0
-	case $1 in ext4|ext3|ext2|fat|vfat|ntfs|exfat|none) return 0 ;; *) return 1 ;; esac
+	valid_word "$1"
 }
 
 valid_volume_type() {
@@ -227,8 +232,7 @@ valid_flag() {
 }
 
 valid_mount_options() {
-	[ -z "$1" ] && return 0
-	[ "$1" = nokernelcrypto ]
+	valid_word "$1"
 }
 
 valid_random() {
@@ -572,47 +576,6 @@ run_fsck_cmd() {
 			return 127
 			;;
 	esac
-}
-
-pkg_allowed() {
-	case $1 in
-		e2fsprogs|kmod-fs-ext4|dosfstools|kmod-fs-vfat|ntfs-3g-utils|kmod-fs-ntfs3|exfat-mkfs|exfat-fsck|kmod-fs-exfat)
-			return 0 ;;
-		*) return 1 ;;
-	esac
-}
-
-cmd_pkg_install() {
-	read_json
-	json_get_var packages packages
-	ab=$(apk_bin)
-	if [ -z "$ab" ]; then
-		json_fail "apk not found"
-		return 0
-	fi
-	safe=
-	set -f
-	for p in $packages; do
-		pkg_allowed "$p" || {
-			set +f
-			json_fail "package not allowed: $p"
-			return 0
-		}
-		safe="$safe $p"
-	done
-	set +f
-	[ -n "$safe" ] || {
-		json_fail "no packages"
-		return 0
-	}
-	if ! new_job; then
-		json_fail "$NEW_JOB_ERR"
-		return 0
-	fi
-	# shellcheck disable=SC2086
-	( "$ab" add $safe > "$JOB.log" 2>&1; echo $? > "$JOB.rc" ) </dev/null >/dev/null 2>&1 &
-	job_track
-	json_started "apk add$safe"
 }
 
 # /proc/mounts encodes space, tab and backslash as octal escapes.
@@ -1038,7 +1001,8 @@ job_live() {
 }
 
 # pin_recover <private dir>: undo an interrupted create_pinned using the
-# record kept inside the private directory (.vc-pin: file name and mode),
+# record kept inside the private directory (.vc-pin: file name, mode and
+# the job's own name for it, so that another job's mapping never matches),
 # so it also works after a reboot cleared /var/run. A new file (n) is
 # dropped; an existing container that was hard-linked (l) keeps its own
 # name; one that was renamed (r) is put back. A temporary mapping that
@@ -1048,27 +1012,30 @@ pin_recover() {
 	(
 		cd -P -- "$1" 2>/dev/null || exit 0
 		[ "$(pwd -P)" = "$1" ] && [ -O . ] && [ -f ./.vc-pin ] || exit 0
-		{ read -r _rn; read -r _rm; } < ./.vc-pin
+		{ read -r _rn; read -r _rm; read -r _pn; } < ./.vc-pin
 		case $_rn in ''|*/*|.|..) exit 0 ;; esac
+		# Records from before per-job names hold only the file name.
+		[ -n "$_pn" ] || _pn=$_rn
+		case $_pn in */*|.|..) exit 0 ;; esac
 		vc_list_rows "$("$VC" --text --non-interactive --list 2>/dev/null)" |
-			awk -F '\t' -v p="/proc/self/cwd/$_rn" '$2 == p { print $1 }' |
+			awk -F '\t' -v p="/proc/self/cwd/$_pn" '$2 == p { print $1 }' |
 			while read -r _s; do
 				"$VC" --text --non-interactive --force --unmount --slot="$_s" >/dev/null 2>&1
 			done
 		case $_rm in
-			r) { [ -e "./$_rn" ] || [ -L "./$_rn" ]; } && mv -n -T "./$_rn" "../$_rn" ;;
+			r) { [ -e "./$_pn" ] || [ -L "./$_pn" ]; } && mv -n -T "./$_pn" "../$_rn" ;;
 			l)
 				# Drop the private link only while the name still holds
 				# the container, or after linking it back to a free name.
-				_i=$(ls -id -- "./$_rn" 2>/dev/null | awk '{ print $1 }')
+				_i=$(ls -id -- "./$_pn" 2>/dev/null | awk '{ print $1 }')
 				if [ -n "$_i" ] && { [ "$(ls -id -- "../$_rn" 2>/dev/null | awk '{ print $1 }')" = "$_i" ] ||
-					{ [ ! -e "../$_rn" ] && [ ! -L "../$_rn" ] && ln -- "./$_rn" "../$_rn" 2>/dev/null; }; }; then
-					rm -f "./$_rn"
+					{ [ ! -e "../$_rn" ] && [ ! -L "../$_rn" ] && ln -- "./$_pn" "../$_rn" 2>/dev/null; }; }; then
+					rm -f "./$_pn"
 				fi
 				;;
-			*) rm -f "./$_rn" ;;
+			*) rm -f "./$_pn" ;;
 		esac
-		[ -e "./$_rn" ] || [ -L "./$_rn" ] && exit 0
+		[ -e "./$_pn" ] || [ -L "./$_pn" ] && exit 0
 		rm -f ./.vc-pin
 		cd .. && rmdir "${1##*/}"
 	) 2>/dev/null
@@ -1117,13 +1084,14 @@ create_pinned() {
 		fi
 		printf '%s\n' "$_here/$_pd" > "$JOB.pin"
 		trap 'pin_recover "$_here/$_pd"; exit 143' TERM INT HUP
-		_f=./$_name
-		VC_PIN_PATH=/proc/self/cwd/$_name
+		_pn=vc-$JOB_ID
+		_f=./$_pn
+		VC_PIN_PATH=/proc/self/cwd/$_pn
 		if [ "$_ex" = 1 ]; then
-			printf '%s\nl\n' "$_name" > ./.vc-pin
+			printf '%s\nl\n%s\n' "$_name" "$_pn" > ./.vc-pin
 			_links=2
 			if ! ln -- "../$_name" "$_f" 2>/dev/null; then
-				printf '%s\nr\n' "$_name" > ./.vc-pin
+				printf '%s\nr\n%s\n' "$_name" "$_pn" > ./.vc-pin
 				_links=1
 				mv -n -T "../$_name" "$_f" 2>/dev/null
 			fi
@@ -1143,7 +1111,7 @@ create_pinned() {
 				# container back if the name is free, never drop it.
 				if { [ -e "../$_name" ] || [ -L "../$_name" ]; } || ! ln -- "$_f" "../$_name" 2>/dev/null; then
 					printf '\n%s was replaced while veracrypt worked on it; the container is at %s\n' \
-						"$_dst" "$_here/$_pd/$_name"
+						"$_dst" "$_here/$_pd/$_pn"
 					rm -f "$JOB.pin"
 					exit 1
 				fi
@@ -1152,7 +1120,7 @@ create_pinned() {
 			fi
 			if [ "$_links" = 1 ] && { ! mv -n -T "$_f" "../$_name" || [ -e "$_f" ]; }; then
 				printf '\n%s was recreated while veracrypt worked on it; the container is at %s\n' \
-					"$_dst" "$_here/$_pd/$_name"
+					"$_dst" "$_here/$_pd/$_pn"
 				rm -f "$JOB.pin"
 				exit 1
 			fi
@@ -1160,7 +1128,7 @@ create_pinned() {
 			cd .. && rmdir "$_pd" 2>/dev/null
 			exit "$_rc"
 		fi
-		printf '%s\nn\n' "$_name" > ./.vc-pin
+		printf '%s\nn\n%s\n' "$_name" "$_pn" > ./.vc-pin
 		"$@" "$VC_PIN_PATH"
 		_rc=$?
 		trap - TERM INT HUP
@@ -1282,8 +1250,8 @@ allowed_vol_path() {
 	allowed_mnt_path "$1" || allowed_blockdev "$1"
 }
 
-# Comma-separated keyfiles (",," is a literal comma): every absolute entry
-# must be under /mnt/<disk>/; token:// and emv:// entries are allowed.
+# Comma-separated keyfiles (",," is a literal comma): under /mnt/<disk>/ or
+# /etc/veracrypt/ (as in the package's config), or token:// / emv:// entries.
 allowed_keyfiles() {
 	[ -n "$1" ] || return 0
 	_sep=$(printf '\001')
@@ -1295,6 +1263,7 @@ allowed_keyfiles() {
 		_k=$(printf '%s' "$_k" | sed "s/$_sep/,/g")
 		case $_k in
 			token://slot/*|emv://slot/*) ;;
+			/etc/veracrypt/?*) ;;
 			/*) allowed_mnt_path "$_k" || { IFS=$_oldifs; set +f; return 1; } ;;
 			*) IFS=$_oldifs; set +f; return 1 ;;
 		esac
@@ -1583,8 +1552,12 @@ automount_one() {
 	_m=$2
 	_s=$3
 	_k=$4
+	_o=${6:-nokernelcrypto}
+	_r=$7
+	[ "$_r" = 1 ] && _o="$_o,ro"
 	set -- --text --non-interactive --pim="${5:-0}" --protect-hidden=no \
-		--mount-options=nokernelcrypto --slot="$_s"
+		--mount-options="$_o" --slot="$_s"
+	[ "$_r" = 1 ] && set -- "$@" --fs-options=ro
 	[ -n "$_k" ] && set -- "$@" --keyfiles="$_k"
 	mkdir -p "$_m" 2>/dev/null || true
 	# Lets the prompt dialog recognise "Enter password for <volume>".
@@ -1617,6 +1590,8 @@ automount_favorite() {
 	config_get _s "$1" slot
 	config_get _p "$1" pim
 	config_get _ph "$1" protect_hidden
+	config_get _mo "$1" mount_options
+	config_get _ro "$1" read_only
 	[ -n "$_v" ] && [ -n "$_m" ] || return 0
 	_m=${_m%/}
 	if [ "$_ph" = yes ]; then
@@ -1624,6 +1599,7 @@ automount_favorite() {
 		return 0
 	fi
 	valid_pim "$_p" || { printf 'skipped %s: invalid PIM\n' "$1"; return 0; }
+	valid_mount_options "$_mo" || { printf 'skipped %s: invalid mount options\n' "$1"; return 0; }
 	case ${_m#/mnt/} in
 		''|*/*|"$_m")
 			printf 'skipped %s: mountpoint must be directly under /mnt\n' "$1"
@@ -1651,7 +1627,7 @@ automount_favorite() {
 		return 0
 	fi
 	valid_slot "$_s" && [ -n "$_s" ] || _s=$(free_slot) || return 0
-	automount_one "$_v" "$_m" "$_s" "${_k:-$keyfiles}" "${_p:-$pim}" && am_count=$((am_count + 1))
+	automount_one "$_v" "$_m" "$_s" "${_k:-$keyfiles}" "${_p:-$pim}" "$_mo" "$_ro" && am_count=$((am_count + 1))
 }
 
 # Mount favorites from /etc/config/veracrypt and/or try the password on
@@ -1722,6 +1698,8 @@ cmd_run() {
 	json_get_var allow_insecure_mount allow_insecure_mount
 	json_get_var fsck_auto fsck_auto
 	json_get_var backup_file backup_file
+	read_only=
+	fs_options=
 
 	# jshn exports what it reads; keep secrets out of every child's environment.
 	for _v in password new_password protection_password token_pin; do
@@ -1746,6 +1724,7 @@ cmd_run() {
 		[ -n "$hash" ] || hash=$(uci -q get "veracrypt.${name}.hash")
 		[ -n "$encryption" ] || encryption=$(uci -q get "veracrypt.${name}.encryption")
 		[ -n "$mount_options" ] || mount_options=$(uci -q get "veracrypt.${name}.mount_options")
+		read_only=$(uci -q get "veracrypt.${name}.read_only")
 	fi
 
 	# token:// keyfiles need the PKCS #11 library set under Settings.
@@ -1905,7 +1884,7 @@ cmd_run() {
 	esac
 	if ! allowed_keyfiles "$keyfiles" || ! allowed_keyfiles "$new_keyfiles" \
 		|| ! allowed_keyfiles "$protection_keyfiles"; then
-		json_fail "keyfiles must be under /mnt/<disk>/, or token:// / emv:// paths"
+		json_fail "keyfiles must be under /mnt/<disk>/ or /etc/veracrypt/, or token:// / emv:// paths"
 		return 0
 	fi
 	if ! allowed_token_lib "$token_lib"; then
@@ -1956,12 +1935,10 @@ cmd_run() {
 			;;
 		mount|auto-mount)
 			encryption=
-			hash=
 			size=
 			volume_type=
-			# VeraCrypt detects the inner filesystem; "none" only maps the
-			# volume (e.g. to format it), without mounting a filesystem.
-			[ "$filesystem" = none ] || filesystem=
+			# VeraCrypt's name for FAT; "vfat" from older favorites.
+			[ "$filesystem" = vfat ] && filesystem=fat
 			quick=
 			new_password=
 			new_pim=
@@ -1974,8 +1951,11 @@ cmd_run() {
 			[ -n "$protect_hidden" ] || protect_hidden=no
 			if [ "$action" = auto-mount ]; then
 				[ -n "$auto_mount" ] || auto_mount=favorites
+				hash=
+				filesystem=
 			else
 				auto_mount=
+				[ "$read_only" = 1 ] && mount_options="$mount_options,ro" fs_options=ro
 			fi
 			;;
 		change)
@@ -2066,6 +2046,7 @@ cmd_run() {
 	[ -n "$random_source" ] && set -- "$@" --random-source="$random_source"
 	[ -n "$token_lib" ] && set -- "$@" --token-lib="$token_lib"
 	[ -n "$mount_options" ] && set -- "$@" --mount-options="$mount_options"
+	[ -n "$fs_options" ] && set -- "$@" --fs-options="$fs_options"
 
 	out=
 	code=0
@@ -2153,13 +2134,13 @@ cmd_run() {
 				tool=$(fsck_bin_for "$hint")
 				if [ -z "$tool" ]; then
 					pkgs=$(fsck_pkgs_for "$hint")
-					json_fail_pkgs "fsck tools for $hint are not installed. Checking a volume cannot be done without them. apk add $pkgs" "$pkgs"
+					json_fail_pkgs "fsck tools for $hint are not installed. Checking a volume cannot be done without them. Install $pkgs under System → Software." "$pkgs"
 					return 0
 				fi
 			else
 				tool=$(fsck_bin_for "")
 				if [ -z "$tool" ]; then
-					json_fail_pkgs "No fsck tools installed (e2fsck, fsck.fat, fsck.exfat, ntfsfix). Checking a volume cannot be done without them. apk add e2fsprogs (ext*), dosfstools (FAT), exfat-fsck (exFAT), or ntfs-3g-utils (NTFS)." "e2fsprogs"
+					json_fail_pkgs "No fsck tools installed (e2fsck, fsck.fat, fsck.exfat, ntfsfix). Checking a volume cannot be done without them. Install e2fsprogs (ext*), dosfstools (FAT), exfat-fsck (exFAT) or ntfs-3g-utils (NTFS) under System → Software." "e2fsprogs"
 					return 0
 				fi
 			fi
@@ -2238,7 +2219,7 @@ cmd_run() {
 					tool=$(fsck_bin_for "$fst")
 					if [ -z "$tool" ]; then
 						pkgs=$(fsck_pkgs_for "$fst")
-						printf 'fsck tools for %s are not installed. Checking a volume cannot be done without them. apk add %s\n' "${fst:-unknown}" "$pkgs"
+						printf 'fsck tools for %s are not installed. Checking a volume cannot be done without them. Install %s under System → Software.\n' "${fst:-unknown}" "$pkgs"
 						echo "$pkgs" > "$JOB.need"
 						[ "$own" = 1 ] && vc_unmount_vol "$vol_path" "$sl"
 						echo 1 > "$JOB.rc"
@@ -2289,7 +2270,7 @@ cmd_run() {
 			case $filesystem in
 				ext2|ext3|ext4)
 					if ! have_bin mkfs.ext4; then
-						json_fail "filesystem $filesystem needs mkfs.ext4 (apk add e2fsprogs). Use filesystem=none, or install e2fsprogs first."
+						json_fail "filesystem $filesystem needs mkfs.ext4 from e2fsprogs. Use filesystem=none, or install e2fsprogs first."
 						return 0
 					fi
 					;;
@@ -2638,7 +2619,7 @@ cmd_run() {
 
 case "$1" in
 	list)
-		echo '{"status":{},"listdir":{"path":"str"},"listdev":{},"mkdir":{"path":"str"},"rm":{"path":"str"},"job":{"id":"str"},"job_log":{"id":"str"},"job_abort":{"id":"str"},"job_dismount":{"id":"str"},"tools":{},"pkg_install":{"packages":"str"},"run":{"action":"str","name":"str","volume":"str","mountpoint":"str","password":"str","new_password":"str","pim":"str","new_pim":"str","hash":"str","new_hash":"str","encryption":"str","filesystem":"str","keyfiles":"str","new_keyfiles":"str","protect_hidden":"str","protection_password":"str","protection_pim":"str","protection_hash":"str","protection_keyfiles":"str","slot":"str","size":"str","volume_type":"str","random_source":"str","token_lib":"str","token_pin":"str","mount_options":"str","auto_mount":"str","force":"str","all":"str","quick":"str","no_size_check":"str","legacy_password_maxlength":"str","allow_insecure_mount":"str","fsck_auto":"str","backup_file":"str"}}'
+		echo '{"status":{},"listdir":{"path":"str"},"listdev":{},"mkdir":{"path":"str"},"rm":{"path":"str"},"job":{"id":"str"},"job_log":{"id":"str"},"job_abort":{"id":"str"},"job_dismount":{"id":"str"},"tools":{},"run":{"action":"str","name":"str","volume":"str","mountpoint":"str","password":"str","new_password":"str","pim":"str","new_pim":"str","hash":"str","new_hash":"str","encryption":"str","filesystem":"str","keyfiles":"str","new_keyfiles":"str","protect_hidden":"str","protection_password":"str","protection_pim":"str","protection_hash":"str","protection_keyfiles":"str","slot":"str","size":"str","volume_type":"str","random_source":"str","token_lib":"str","token_pin":"str","mount_options":"str","auto_mount":"str","force":"str","all":"str","quick":"str","no_size_check":"str","legacy_password_maxlength":"str","allow_insecure_mount":"str","fsck_auto":"str","backup_file":"str"}}'
 		;;
 	call)
 		case "$2" in
@@ -2652,7 +2633,6 @@ case "$1" in
 			job_abort) cmd_job_abort ;;
 			job_dismount) cmd_job_dismount ;;
 			tools) cmd_tools ;;
-			pkg_install) cmd_pkg_install ;;
 			run) cmd_run ;;
 		esac
 		;;

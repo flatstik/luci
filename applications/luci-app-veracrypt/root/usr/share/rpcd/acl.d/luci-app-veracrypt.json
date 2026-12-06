@@ -22,13 +22,5 @@
 			},
 			"uci": [ "veracrypt" ]
 		}
-	},
-	"luci-app-veracrypt-pkg": {
-		"description": "Allow the VeraCrypt page to install missing filesystem and fsck tools with apk",
-		"write": {
-			"ubus": {
-				"luci.veracrypt": [ "pkg_install" ]
-			}
-		}
 	}
 }

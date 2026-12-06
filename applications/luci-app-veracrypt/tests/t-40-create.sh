@@ -27,3 +27,8 @@ case $(cat "$TR/tmp/vcstub.createargs" 2>/dev/null) in
 	*--mount-options=nokernelcrypto*) ok "create formats with nokernelcrypto" ;;
 	*) nok "create formats with nokernelcrypto" "$(cat "$TR/tmp/vcstub.createargs" 2>/dev/null)" ;;
 esac
+# Each job writes through its own name, so another job's mapping never matches.
+case $(cat "$TR/tmp/vcstub.createargs" 2>/dev/null) in
+	*" /proc/self/cwd/vc-$J") ok "create writes through a per-job name" ;;
+	*) nok "create writes through a per-job name" "$(cat "$TR/tmp/vcstub.createargs" 2>/dev/null)" ;;
+esac
